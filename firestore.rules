@@ -1,0 +1,1228 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model & Architecture (DPDP Act 2023 Compliant)
+    // ===============================================================
+    //
+    // 1. Collection: profiles
+    //    Document ID: {userId} (matches Firebase Auth UID)
+    //    Fields:
+    //      - id: string (optional, must match {userId})
+    //      - fullName / full_name: string (optional, 1-100 chars)
+    //      - email: string (optional, 1-150 chars)
+    //      - phone: string (optional, 1-30 chars)
+    //      - role: string ('patient' | 'doctor' | 'staff' | 'admin')
+    //      - clinicId: string (optional, 1-120 chars)
+    //      - staffCode / staff_code: string (optional, 1-50 chars)
+    //      - createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 2. Collection: clinics
+    //    Document ID: {clinicId}
+    //    Fields:
+    //      - name: string (required on create, 1-120 chars)
+    //      - slug: string (required on create, 1-80 chars)
+    //      - doctorId / doctor_id: string (owner UID)
+    //      - staffAccessCode / staff_access_code: null only on public doc (deprecated; stored in clinic_secrets)
+    //      - activeChambers: map (optional, max 50 entries, { [docId]: chamberPayload })
+    //      - openingTime / closingTime: string (optional, 1-20 chars)
+    //      - slotDurationMinutes: number (optional, 5-240)
+    //      - averageConsultationMinutes: number (optional, 1-120)
+    //      - availabilityStatus: string ('available' | 'on_break' | 'off_duty')
+    //      - acceptingWalkIns / emergencyPaused: bool (optional)
+    //      - delayMinutes: number (optional, 0-720)
+    //      - delayReason: string (optional, 0-500 chars)
+    //      - delayActive: bool (optional)
+    //      - delayBroadcastBy: string (optional, 0-100 chars)
+    //      - delayUpdatedAt: timestamp / string (optional)
+    //      - phone / address: string (optional)
+    //      - createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 3. Collection: clinic_staff
+    //    Document ID: {membershipId} (typically {clinicId}_{staffId})
+    //    Fields:
+    //      - clinicId: string (required, 1-100 chars, immutable)
+    //      - staffId: string (required, 1-100 chars, immutable)
+    //      - staffName: string (optional, 1-100 chars)
+    //      - role: string (optional, 1-50 chars)
+    //      - accessCode: string (optional, 4-50 chars, required for staff self-join verification)
+    //      - createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 4. Collection: clinic_secrets
+    //    Document ID: {clinicId}
+    //    Fields:
+    //      - clinicId: string (optional, 1-100 chars)
+    //      - staffAccessCode: string (required, 4-50 chars)
+    //      - createdAt / updatedAt: timestamp / string (optional)
+    //    Note: Read strictly restricted to admins and that specific clinic's doctor (no cross-clinic staff reads);
+    //          clinic_staff pairing verifies accessCode via server-side rules get().
+    //
+    // 4b. Collection: clinic_code_lookups (Zero-Enumeration Staff Pairing Index)
+    //     Document ID: {accessCode} (normalized 4-50 char access code)
+    //     Fields:
+    //       - clinicId: string (required, 1-100 chars, immutable on update for non-admins)
+    //       - updatedAt: timestamp / string (optional, string <= 100 chars)
+    //     Note: allow list is false; get allowed only for authenticated staff/doctor/admin knowing exact accessCode.
+    //
+    // 5. Collection: queue_entries (Restricted list: authenticated staff/admin/owning patient; get by exact entryId)
+    //    Document ID: {entryId}
+    //    Fields:
+    //      - clinicId: string (required, 1-100 chars, immutable)
+    //      - patientName: string (required, 1-100 chars)
+    //      - patientPhone: string (optional, 1-30 chars)
+    //      - patientId: string (optional, 1-100 chars)
+    //      - visitReason: string (optional, 1-500 chars)
+    //      - tokenNumber: int (required, positive integer 1-10000)
+    //      - status: string ('waiting' | 'called' | 'on_hold' | 'in_consultation' | 'completed' | 'cancelled')
+    //      - checkedInAt: timestamp / string (required, immutable)
+    //      - calledChamber / assignedChamber: string (optional, 1-50 chars)
+    //      - department: string (optional, <= 50 chars)
+    //      - departmentName: string (optional, <= 100 chars)
+    //      - departmentPrefix: string (optional, <= 10 chars)
+    //      - departmentIcon: string (optional, <= 20 chars)
+    //      - departmentColor: string (optional, <= 30 chars)
+    //      - departmentBg: string (optional, <= 30 chars)
+    //      - departmentBorder: string (optional, <= 30 chars)
+    //      - entryDate: string (optional, <= 20 chars)
+    //      - hasPrescription / hasDiagnosticOrder: bool (optional)
+    //      - prescriptionId / diagnosticOrderId: string (optional, 1-100 chars)
+    //      - holdAt: timestamp / string (optional)
+    //      - holdReason: string (optional, max 200 chars)
+    //      - proximityAlertSent: bool (optional, immutable once true)
+    //      - proximityAlertSentAt: timestamp / string (optional)
+    //      - proximityAlertAheadCount: int (optional, 0-1000)
+    //      - cancelSecret: string (optional, <= 128 chars, guest cancel proof)
+    //      - calledAt / completedAt / cancelledAt / updatedAt: timestamp / string (optional)
+    //
+    // 6. Collection: appointments
+    //    Document ID: {appointmentId}
+    //    Fields:
+    //      - clinicId: string (required, 1-100 chars, immutable)
+    //      - patientId: string (optional, null for public guests, 1-100 chars)
+    //      - patientName: string (required, 1-100 chars)
+    //      - patientPhone: string (optional, 1-30 chars)
+    //      - appointmentAt: string (required, 1-50 chars)
+    //      - status: string ('scheduled' | 'confirmed' | 'arrived' | 'completed' | 'cancelled')
+    //      - doctorId / doctorName: string (optional, 1-100 chars)
+    //      - visitReason: string (optional, 1-500 chars)
+    //      - tokenNumber: int (optional, positive integer)
+    //      - queueEntryId: string (optional, 1-100 chars)
+    //      - arrivedAt / cancelledAt / createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 7. Collection: clinic_slots (Zero PII Availability Registry)
+    //    Document ID: {slotId} (typically {clinicId}_{appointmentAtIsoSafe})
+    //    Fields:
+    //      - clinicId: string (required, 1-100 chars)
+    //      - appointmentAt: string (required, 1-50 chars)
+    //      - status: string ('scheduled' | 'confirmed' | 'arrived' | 'completed' | 'cancelled')
+    //      - doctorId: string (optional, 1-120 chars)
+    //      - source: string (optional, 1-50 chars)
+    //      - createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 8. Collection: appointment_checkins (Privacy-Safe Deterministic Lookup)
+    //    Document ID: {checkInKey} ({clinicId}_{clean10DigitPhone}_{date})
+    //    Fields:
+    //      - clinicId: string (required, 1-100 chars)
+    //      - appointmentId: string (optional, 1-100 chars)
+    //      - patientName: string (required, 1-100 chars)
+    //      - patientPhone: string (required, 7-30 chars)
+    //      - appointmentAt: string (required, 1-50 chars)
+    //      - status: string ('scheduled' | 'confirmed' | 'arrived' | 'completed' | 'cancelled')
+    //      - doctorName: string (optional, 1-100 chars)
+    //      - visitReason: string (optional, 1-500 chars)
+    //      - department: string (optional, <= 50 chars)
+    //      - departmentName: string (optional, <= 100 chars)
+    //      - departmentPrefix: string (optional, <= 10 chars)
+    //      - tokenNumber: int (optional, positive integer)
+    //      - queueEntryId: string (optional, 1-100 chars)
+    //      - arrivedAt / createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 9. Collection: prescriptions
+    //    Document ID: {prescriptionId}
+    //    Fields:
+    //      - clinicId: string (required, 1-100 chars, immutable)
+    //      - doctorId: string (required, 1-100 chars, immutable)
+    //      - patientId: string (optional, 1-100 chars, immutable)
+    //      - patientName: string (required, 1-100 chars, immutable)
+    //      - patientPhone: string (optional, 1-30 chars)
+    //      - tokenNumber: int (optional, positive integer)
+    //      - diagnosis: string (required, 1-1000 chars)
+    //      - medicines: list / string (required, max 50 items or chars)
+    //      - followUp: string (optional, 1-200 chars)
+    //      - dispensingStatus: string ('pending' | 'dispensed')
+    //      - dispensedAt / createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 10. Collection: diagnostics_orders
+    //     Document ID: {orderId}
+    //     Fields:
+    //       - clinicId: string (required, 1-100 chars, immutable)
+    //       - doctorId: string (optional, 1-120 chars)
+    //       - patientId: string (optional, 1-120 chars)
+    //       - patientName: string (required, 1-100 chars)
+    //       - testName: string (required, 1-150 chars)
+    //       - roomName: string (optional, 1-100 chars)
+    //       - priority: string ('routine' | 'urgent' | 'stat' | 'normal')
+    //       - status: string ('pending' | 'in_scan' | 'completed' | 'cancelled')
+    //       - queueEntryId: string (optional, 1-120 chars)
+    //       - tokenNumber: int (optional, positive integer)
+    //       - orderedAt / createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 11. Collection: admin_audit_logs (Append-Only Immutable Audit Log)
+    //     Document ID: {logId}
+    //     Fields:
+    //       - action: string (required, 1-100 chars)
+    //       - targetUserId: string (optional, 1-120 chars)
+    //       - targetEmail: string (optional, 1-150 chars)
+    //       - newRole: string (optional, 1-50 chars)
+    //       - performedBy: string (optional, 1-150 chars)
+    //       - timestamp: timestamp / string (optional)
+    //
+    // 12. Collection: clinic_counters (Atomic Daily Token Counter)
+    //     Document ID: {counterId} (e.g. {clinicId}_{date})
+    //     Fields:
+    //       - clinicId: string (required, 1-100 chars, immutable)
+    //       - date: string (required, 8-20 chars, immutable)
+    //       - lastToken: int (required, positive integer 1-10000, monotonic)
+    //       - department: string (optional, 1-50 chars)
+    //
+    // 13. Collection: push_subscriptions
+    //     Document ID: {subId} (typically {clinicId}_{endpointHash})
+    //     Fields:
+    //       - endpoint: string (required, 1-2000 chars, must start with https://)
+    //       - keys: map (required, containing auth [1-200 chars] & p256dh [1-500 chars])
+    //       - clinicId: string (optional, 1-120 chars)
+    //       - queueEntryId: string (optional, 1-120 chars)
+    //       - tokenNumber: number (optional)
+    //       - patientId: string (optional, 1-120 chars)
+    //       - patientPhone: string (optional, 1-30 chars)
+    //       - userAgent: string (optional, 1-500 chars)
+    //       - createdAt / updatedAt: timestamp / string (optional)
+    //
+    // 14. Collection: queue_status (Zero-PII Public Live Queue Mirror)
+    //     Document ID: {entryId} (mirrors queue_entries/{entryId})
+    //     Fields:
+    //       - clinicId: string (required, 1-100 chars, immutable on update)
+    //       - tokenNumber: int (required, positive integer 1-10000)
+    //       - status: string ('waiting' | 'called' | 'on_hold' | 'in_consultation' | 'completed' | 'cancelled')
+    //       - department: string / null (optional, <= 50 chars)
+    //       - departmentName: string / null (optional, <= 100 chars)
+    //       - departmentPrefix: string / null (optional, <= 10 chars)
+    //       - departmentIcon: string / null (optional, <= 20 chars)
+    //       - departmentColor: string / null (optional, <= 30 chars)
+    //       - departmentBg: string / null (optional, <= 30 chars)
+    //       - departmentBorder: string / null (optional, <= 30 chars)
+    //       - calledChamber: string / null (optional, <= 50 chars)
+    //       - assignedChamber: string / null (optional, <= 50 chars)
+    //       - calledByDoctorName: string / null (optional, <= 100 chars)
+    //       - entryDate: string / null (optional, <= 20 chars)
+    //       - updatedAt: timestamp / string (optional, string <= 100 chars)
+    //     Note: Strictly forbids PII keys (patientName, patientPhone, patientId, visitReason, consentRecord, clientIpHash, email, phone).
+    //
+    // 15. Collection: queue_lookups (Anti-Enumeration Deterministic Lookup Index)
+    //     Document ID: {lookupKey} ({clinicId}_{clean10Phone}_{tokenNumber}_{entryDate})
+    //     Fields:
+    //       - clinicId: string (required, 1-100 chars, immutable on update)
+    //       - queueEntryId: string (required, 1-100 chars)
+    //       - tokenNumber: int (required, positive integer 1-10000)
+    //       - entryDate: string (required, 8-20 chars)
+    //       - department: string / null (optional, <= 50 chars)
+    //       - departmentPrefix: string / null (optional, <= 10 chars)
+    //       - createdAt: timestamp / string (optional, string <= 100 chars)
+    //     Note: allow list is false; get only by exact deterministic key; strictly forbids PII keys.
+    //
+    // 16. Collection: queue_cancel_tokens (Private Write-Only Cancel Proof Tokens)
+    //     Document ID: {entryId} (matches queue_entries/{entryId})
+    //     Fields:
+    //       - clinicId: string (required, 1-100 chars)
+    //       - secret: string (required, 16-128 chars)
+    //       - createdAt: timestamp / string (optional, string <= 100 chars)
+    //     Note: allow read, update, delete are all false (write-only secret vault);
+    //           allow create requires !exists(queue_entries/{entryId}) to prevent post-creation hijack.
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Core Security & Role Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Safely retrieve user role from profiles collection without throwing on missing doc
+    function getUserRole() {
+      return isAuthenticated() && exists(/databases/$(database)/documents/profiles/$(request.auth.uid))
+        ? ('role' in get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data
+            ? get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.role
+            : 'patient')
+        : 'patient';
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        (request.auth.token != null && (
+          ('role' in request.auth.token && request.auth.token.role == 'admin') ||
+          ('admin' in request.auth.token && request.auth.token.admin == true)
+        )) ||
+        getUserRole() == 'admin'
+      );
+    }
+
+    function isDoctor() {
+      return isAuthenticated() && (getUserRole() == 'doctor' || isAdmin());
+    }
+
+    // Check if user is the designated doctor or practicing team doctor of a clinic
+    function isClinicDoctor(clinicId) {
+      return isAuthenticated() && (
+        isAdmin() ||
+        (
+          clinicId is string &&
+          clinicId.size() > 0 &&
+          (
+            (
+              getUserRole() == 'doctor' &&
+              exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) &&
+              'clinicId' in get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data &&
+              get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.clinicId == clinicId
+            ) ||
+            (
+              exists(/databases/$(database)/documents/clinics/$(clinicId)) &&
+              (
+                ('doctorId' in get(/databases/$(database)/documents/clinics/$(clinicId)).data &&
+                 get(/databases/$(database)/documents/clinics/$(clinicId)).data.doctorId == request.auth.uid) ||
+                ('doctor_id' in get(/databases/$(database)/documents/clinics/$(clinicId)).data &&
+                 get(/databases/$(database)/documents/clinics/$(clinicId)).data.doctor_id == request.auth.uid) ||
+                ('activeChambers' in get(/databases/$(database)/documents/clinics/$(clinicId)).data &&
+                 get(/databases/$(database)/documents/clinics/$(clinicId)).data.activeChambers is map &&
+                 request.auth.uid in get(/databases/$(database)/documents/clinics/$(clinicId)).data.activeChambers)
+              )
+            )
+          )
+        )
+      );
+    }
+
+    // Check if user is verified staff, doctor, or admin at a specific clinic
+    function isClinicStaff(clinicId) {
+      return isAuthenticated() && (
+        isAdmin() ||
+        (
+          clinicId is string &&
+          clinicId.size() > 0 &&
+          (
+            isClinicDoctor(clinicId) ||
+            exists(/databases/$(database)/documents/clinic_staff/$(clinicId + '_' + request.auth.uid)) ||
+            (
+              exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) &&
+              'clinicId' in get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data &&
+              get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.clinicId == clinicId &&
+              getUserRole() in ['staff', 'doctor']
+            )
+          )
+        )
+      );
+    }
+
+    // ===============================================================
+    // 1. User Profiles Collection
+    // ===============================================================
+    match /profiles/{userId} {
+      // Patients can only read their own profile; clinic doctors/staff can only read profiles belonging to their clinic; admins can read any profile
+      allow read: if isOwner(userId) || isAdmin() || (
+        isAuthenticated() &&
+        'clinicId' in resource.data &&
+        resource.data.clinicId != null &&
+        isClinicStaff(resource.data.clinicId)
+      );
+
+      function isValidProfilePayload() {
+        return (!('id' in request.resource.data) || request.resource.data.id == userId) &&
+               (!('fullName' in request.resource.data) || (request.resource.data.fullName is string && request.resource.data.fullName.size() <= 100)) &&
+               (!('full_name' in request.resource.data) || (request.resource.data.full_name is string && request.resource.data.full_name.size() <= 100)) &&
+               (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 30)) &&
+               (!('email' in request.resource.data) || (request.resource.data.email is string && request.resource.data.email.size() <= 150)) &&
+               (!('role' in request.resource.data) || (request.resource.data.role is string && request.resource.data.role in ['patient', 'doctor', 'staff', 'admin'])) &&
+               (!('clinicId' in request.resource.data) || request.resource.data.clinicId == null || (request.resource.data.clinicId is string && request.resource.data.clinicId.size() <= 120)) &&
+               (!('staffCode' in request.resource.data) || request.resource.data.staffCode == null || (request.resource.data.staffCode is string && request.resource.data.staffCode.size() <= 50)) &&
+               (!('staff_code' in request.resource.data) || request.resource.data.staff_code == null || (request.resource.data.staff_code is string && request.resource.data.staff_code.size() <= 50));
+      }
+
+      // Admins can create any profile; non-admins can only create their own profile as 'patient' without clinicId or staffCode
+      allow create: if (
+        isAdmin() ||
+        (
+          isOwner(userId) &&
+          (!('role' in request.resource.data) || request.resource.data.role == 'patient') &&
+          (!('clinicId' in request.resource.data) || request.resource.data.clinicId == null) &&
+          (!('staffCode' in request.resource.data) || request.resource.data.staffCode == null) &&
+          (!('staff_code' in request.resource.data) || request.resource.data.staff_code == null)
+        )
+      ) && isValidProfilePayload();
+
+      // Admins can update any profile; non-admins can update their profile but cannot modify role, id, clinicId, staffCode, or staff_code
+      allow update: if (
+        isAdmin() ||
+        (
+          isOwner(userId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'id', 'clinicId', 'staffCode', 'staff_code'])
+        )
+      ) && isValidProfilePayload();
+
+      // Only admins can delete user profiles
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 2. Clinics Collection
+    // ===============================================================
+    match /clinics/{clinicId} {
+      // Public read is required so patients can scan physical QR codes and load the clinic name/hours
+      allow read: if true;
+
+      function isValidClinicPayload() {
+        return (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 120)) &&
+               (!('slug' in request.resource.data) || (request.resource.data.slug is string && request.resource.data.slug.size() >= 1 && request.resource.data.slug.size() <= 80)) &&
+               (!('staffAccessCode' in request.resource.data) || request.resource.data.staffAccessCode == null || (request.resource.data.staffAccessCode is string && request.resource.data.staffAccessCode.size() <= 50)) &&
+               (!('staff_access_code' in request.resource.data) || request.resource.data.staff_access_code == null || (request.resource.data.staff_access_code is string && request.resource.data.staff_access_code.size() <= 50)) &&
+               (!('slotDurationMinutes' in request.resource.data) || (request.resource.data.slotDurationMinutes is number && request.resource.data.slotDurationMinutes >= 5 && request.resource.data.slotDurationMinutes <= 240)) &&
+               (!('averageConsultationMinutes' in request.resource.data) || (request.resource.data.averageConsultationMinutes is number && request.resource.data.averageConsultationMinutes >= 1 && request.resource.data.averageConsultationMinutes <= 120)) &&
+               (!('acceptingWalkIns' in request.resource.data) || request.resource.data.acceptingWalkIns is bool) &&
+               (!('emergencyPaused' in request.resource.data) || request.resource.data.emergencyPaused is bool) &&
+               (!('availabilityStatus' in request.resource.data) || request.resource.data.availabilityStatus in ['available', 'on_break', 'off_duty']) &&
+               (!('activeChambers' in request.resource.data) || (request.resource.data.activeChambers is map && request.resource.data.activeChambers.size() <= 50)) &&
+               (!('openingTime' in request.resource.data) || (request.resource.data.openingTime is string && request.resource.data.openingTime.size() <= 20)) &&
+               (!('closingTime' in request.resource.data) || (request.resource.data.closingTime is string && request.resource.data.closingTime.size() <= 20)) &&
+               (!('phone' in request.resource.data) || request.resource.data.phone == null || (request.resource.data.phone is string && request.resource.data.phone.size() <= 30)) &&
+               (!('address' in request.resource.data) || request.resource.data.address == null || (request.resource.data.address is string && request.resource.data.address.size() <= 300)) &&
+               (!('delayMinutes' in request.resource.data) || (request.resource.data.delayMinutes is number && request.resource.data.delayMinutes >= 0 && request.resource.data.delayMinutes <= 720)) &&
+               (!('delayReason' in request.resource.data) || request.resource.data.delayReason == null || (request.resource.data.delayReason is string && request.resource.data.delayReason.size() <= 500)) &&
+               (!('delayActive' in request.resource.data) || request.resource.data.delayActive is bool) &&
+               (!('delayBroadcastBy' in request.resource.data) || request.resource.data.delayBroadcastBy == null || (request.resource.data.delayBroadcastBy is string && request.resource.data.delayBroadcastBy.size() <= 100)) &&
+               (!('delayUpdatedAt' in request.resource.data) || request.resource.data.delayUpdatedAt is timestamp || request.resource.data.delayUpdatedAt is string);
+      }
+
+      // Only verified doctors or admins can create a clinic (must not store non-null staffAccessCode on public clinics doc)
+      allow create: if isAuthenticated() && (
+        isAdmin() ||
+        (
+          isDoctor() && (
+            (('doctorId' in request.resource.data) && request.resource.data.doctorId == request.auth.uid) ||
+            (('doctor_id' in request.resource.data) && request.resource.data.doctor_id == request.auth.uid)
+          )
+        )
+      ) && isValidClinicPayload() &&
+        request.resource.data.name is string && request.resource.data.name.size() >= 1 &&
+        request.resource.data.slug is string && request.resource.data.slug.size() >= 1 &&
+        (!('staffAccessCode' in request.resource.data) || request.resource.data.staffAccessCode == null) &&
+        (!('staff_access_code' in request.resource.data) || request.resource.data.staff_access_code == null);
+
+      // Only the owning doctor or admin can change doctorId; staff & doctors can update operational fields (activeChambers, delay fields, availability, schedule, etc.)
+      // staffAccessCode / staff_access_code cannot be set or updated to a non-null value on public clinics docs
+      allow update: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(clinicId) ||
+        (('doctorId' in resource.data) && resource.data.doctorId == request.auth.uid) ||
+        (('doctor_id' in resource.data) && resource.data.doctor_id == request.auth.uid) ||
+        (
+          isClinicStaff(clinicId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['doctorId', 'doctor_id', 'staffAccessCode', 'staff_access_code'])
+        )
+      ) && isValidClinicPayload() && (
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['staffAccessCode', 'staff_access_code']) ||
+        (
+          (!('staffAccessCode' in request.resource.data) || request.resource.data.staffAccessCode == null) &&
+          (!('staff_access_code' in request.resource.data) || request.resource.data.staff_access_code == null)
+        )
+      );
+
+      // Only the clinic doctor or admin can delete the clinic
+      allow delete: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(clinicId) ||
+        (('doctorId' in resource.data) && resource.data.doctorId == request.auth.uid) ||
+        (('doctor_id' in resource.data) && resource.data.doctor_id == request.auth.uid)
+      );
+    }
+
+    // ===============================================================
+    // 3. Clinic Staff Linkage Collection
+    // ===============================================================
+    match /clinic_staff/{membershipId} {
+      // Clinic doctors, clinical staff, admins, or the linked staff member can read membership records
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(resource.data.clinicId) ||
+        isClinicStaff(resource.data.clinicId) ||
+        resource.data.staffId == request.auth.uid
+      );
+
+      function isValidClinicStaffPayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.staffId is string &&
+               request.resource.data.staffId.size() > 0 &&
+               request.resource.data.staffId.size() <= 100 &&
+               (!('role' in request.resource.data) || request.resource.data.role == null || (request.resource.data.role is string && request.resource.data.role.size() <= 50)) &&
+               (!('staffName' in request.resource.data) || request.resource.data.staffName == null || (request.resource.data.staffName is string && request.resource.data.staffName.size() <= 100)) &&
+               (!('accessCode' in request.resource.data) || request.resource.data.accessCode == null || (request.resource.data.accessCode is string && request.resource.data.accessCode.size() >= 4 && request.resource.data.accessCode.size() <= 50)) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string);
+      }
+
+      // Only admins, clinic doctor, or an already-provisioned staff user pairing themselves with a matching clinic secret accessCode can create staff membership
+      allow create: if isAuthenticated() && isValidClinicStaffPayload() && (
+        isAdmin() ||
+        isClinicDoctor(request.resource.data.clinicId) ||
+        (
+          getUserRole() == 'staff' &&
+          request.resource.data.staffId == request.auth.uid &&
+          membershipId == request.resource.data.clinicId + '_' + request.auth.uid &&
+          'accessCode' in request.resource.data &&
+          request.resource.data.accessCode is string &&
+          exists(/databases/$(database)/documents/clinic_secrets/$(request.resource.data.clinicId)) &&
+          'staffAccessCode' in get(/databases/$(database)/documents/clinic_secrets/$(request.resource.data.clinicId)).data &&
+          get(/databases/$(database)/documents/clinic_secrets/$(request.resource.data.clinicId)).data.staffAccessCode == request.resource.data.accessCode
+        )
+      );
+
+      // Clinic doctor or admin can update staff records; immutable clinicId and staffId
+      allow update: if isAuthenticated() && isValidClinicStaffPayload() && (
+        isAdmin() ||
+        isClinicDoctor(resource.data.clinicId)
+      ) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clinicId', 'staffId']);
+
+      // Clinic doctor, admin, or the staff member removing their own link can delete
+      allow delete: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(resource.data.clinicId) ||
+        resource.data.staffId == request.auth.uid
+      );
+    }
+
+    // ===============================================================
+    // 4. Clinic Secrets (staffAccessCode — Zero Public, Patient, or Cross-Clinic Staff Read)
+    // ===============================================================
+    match /clinic_secrets/{clinicId} {
+      // Strictly restricted to admins and that specific clinic's doctor; clinic_staff pairing uses internal rules get()
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(clinicId)
+      );
+
+      function isValidClinicSecretPayload() {
+        return request.resource.data.staffAccessCode is string &&
+               request.resource.data.staffAccessCode.size() >= 4 &&
+               request.resource.data.staffAccessCode.size() <= 50 &&
+               (!('clinicId' in request.resource.data) || request.resource.data.clinicId == clinicId) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string);
+      }
+
+      // Only the clinic doctor or admin can write secret codes
+      allow create, update: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(clinicId)
+      ) && isValidClinicSecretPayload();
+
+      allow delete: if isAuthenticated() && (isAdmin() || isClinicDoctor(clinicId));
+    }
+
+    // ===============================================================
+    // 4b. Clinic Code Lookups (Zero-Enumeration Staff Pairing Index)
+    // ===============================================================
+    match /clinic_code_lookups/{accessCode} {
+      // Strictly forbid listing/scraping clinic access codes across clinics
+      allow list: if false;
+
+      // Only authenticated staff, doctors, or admins knowing the exact access code can resolve clinicId
+      allow get: if isAuthenticated() && (
+        isAdmin() ||
+        getUserRole() == 'staff' ||
+        getUserRole() == 'doctor'
+      );
+
+      function isValidClinicCodeLookupPayload() {
+        return request.resource.data.keys().hasOnly(['clinicId', 'updatedAt']) &&
+               accessCode.size() >= 4 &&
+               accessCode.size() <= 50 &&
+               request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 100));
+      }
+
+      allow create: if isAuthenticated() && isValidClinicCodeLookupPayload() && (
+        isAdmin() ||
+        isClinicDoctor(request.resource.data.clinicId)
+      );
+
+      allow update: if isAuthenticated() && isValidClinicCodeLookupPayload() && (
+        isAdmin() ||
+        (
+          isClinicDoctor(resource.data.clinicId) &&
+          request.resource.data.clinicId == resource.data.clinicId
+        )
+      );
+
+      allow delete: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(resource.data.clinicId)
+      );
+    }
+
+    // ===============================================================
+    // 5. Queue Entries Collection (Live Queue Stream & Tokens)
+    // ===============================================================
+    match /queue_entries/{entryId} {
+      // DPDP Act 2023: strictly forbid unauthenticated or cross-clinic listing/scraping of queue_entries PII
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicStaff(resource.data.clinicId) ||
+        ('patientId' in resource.data && resource.data.patientId != null && resource.data.patientId == request.auth.uid)
+      );
+
+      // Single-document lookup is permitted by exact unguessable 20-char entryId (or authenticated owner/staff)
+      allow get: if true;
+
+      function isValidQueuePayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.patientName is string &&
+               request.resource.data.patientName.size() >= 1 &&
+               request.resource.data.patientName.size() <= 100 &&
+               request.resource.data.tokenNumber is int &&
+               request.resource.data.tokenNumber > 0 &&
+               request.resource.data.tokenNumber <= 10000 &&
+               request.resource.data.status in ['waiting', 'called', 'on_hold', 'in_consultation', 'completed', 'cancelled'] &&
+               (!('patientPhone' in request.resource.data) || request.resource.data.patientPhone == null || (request.resource.data.patientPhone is string && request.resource.data.patientPhone.size() <= 30)) &&
+               (!('patientId' in request.resource.data) || request.resource.data.patientId == null || (request.resource.data.patientId is string && request.resource.data.patientId.size() <= 100)) &&
+               (!('visitReason' in request.resource.data) || request.resource.data.visitReason == null || (request.resource.data.visitReason is string && request.resource.data.visitReason.size() <= 500)) &&
+               (!('calledChamber' in request.resource.data) || request.resource.data.calledChamber == null || (request.resource.data.calledChamber is string && request.resource.data.calledChamber.size() <= 50)) &&
+               (!('assignedChamber' in request.resource.data) || request.resource.data.assignedChamber == null || (request.resource.data.assignedChamber is string && request.resource.data.assignedChamber.size() <= 50)) &&
+               (!('department' in request.resource.data) || request.resource.data.department == null || (request.resource.data.department is string && request.resource.data.department.size() <= 50)) &&
+               (!('departmentName' in request.resource.data) || request.resource.data.departmentName == null || (request.resource.data.departmentName is string && request.resource.data.departmentName.size() <= 100)) &&
+               (!('departmentPrefix' in request.resource.data) || request.resource.data.departmentPrefix == null || (request.resource.data.departmentPrefix is string && request.resource.data.departmentPrefix.size() <= 10)) &&
+               (!('departmentIcon' in request.resource.data) || request.resource.data.departmentIcon == null || (request.resource.data.departmentIcon is string && request.resource.data.departmentIcon.size() <= 20)) &&
+               (!('departmentColor' in request.resource.data) || request.resource.data.departmentColor == null || (request.resource.data.departmentColor is string && request.resource.data.departmentColor.size() <= 30)) &&
+               (!('departmentBg' in request.resource.data) || request.resource.data.departmentBg == null || (request.resource.data.departmentBg is string && request.resource.data.departmentBg.size() <= 30)) &&
+               (!('departmentBorder' in request.resource.data) || request.resource.data.departmentBorder == null || (request.resource.data.departmentBorder is string && request.resource.data.departmentBorder.size() <= 30)) &&
+               (!('entryDate' in request.resource.data) || request.resource.data.entryDate == null || (request.resource.data.entryDate is string && request.resource.data.entryDate.size() <= 20)) &&
+               (!('hasPrescription' in request.resource.data) || request.resource.data.hasPrescription is bool) &&
+               (!('hasDiagnosticOrder' in request.resource.data) || request.resource.data.hasDiagnosticOrder is bool) &&
+               (!('prescriptionId' in request.resource.data) || request.resource.data.prescriptionId == null || (request.resource.data.prescriptionId is string && request.resource.data.prescriptionId.size() <= 100)) &&
+               (!('diagnosticOrderId' in request.resource.data) || request.resource.data.diagnosticOrderId == null || (request.resource.data.diagnosticOrderId is string && request.resource.data.diagnosticOrderId.size() <= 100)) &&
+               (!('checkedInAt' in request.resource.data) || request.resource.data.checkedInAt is timestamp || request.resource.data.checkedInAt is string) &&
+               (!('calledAt' in request.resource.data) || request.resource.data.calledAt is timestamp || request.resource.data.calledAt is string) &&
+               (!('completedAt' in request.resource.data) || request.resource.data.completedAt is timestamp || request.resource.data.completedAt is string) &&
+               (!('cancelledAt' in request.resource.data) || request.resource.data.cancelledAt is timestamp || request.resource.data.cancelledAt is string) &&
+               (!('holdAt' in request.resource.data) || request.resource.data.holdAt == null || request.resource.data.holdAt is timestamp || request.resource.data.holdAt is string) &&
+               (!('holdReason' in request.resource.data) || request.resource.data.holdReason == null || (request.resource.data.holdReason is string && request.resource.data.holdReason.size() <= 200)) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string) &&
+               (!('proximityAlertSent' in request.resource.data) || request.resource.data.proximityAlertSent is bool) &&
+               (!('proximityAlertSentAt' in request.resource.data) || request.resource.data.proximityAlertSentAt == null || request.resource.data.proximityAlertSentAt is timestamp || (request.resource.data.proximityAlertSentAt is string && request.resource.data.proximityAlertSentAt.size() <= 100)) &&
+               (!('proximityAlertAheadCount' in request.resource.data) || request.resource.data.proximityAlertAheadCount == null || (request.resource.data.proximityAlertAheadCount is int && request.resource.data.proximityAlertAheadCount >= 0 && request.resource.data.proximityAlertAheadCount <= 1000)) &&
+               (!('cancelSecret' in request.resource.data) || (request.resource.data.cancelSecret is string && request.resource.data.cancelSecret.size() <= 128));
+      }
+
+      function isValidQueueStatusTransition() {
+        return request.resource.data.status == resource.data.status ||
+               (resource.data.status == 'waiting' && request.resource.data.status in ['called', 'cancelled']) ||
+               (resource.data.status == 'called' && request.resource.data.status in ['waiting', 'in_consultation', 'completed', 'cancelled', 'on_hold']) ||
+               (resource.data.status == 'on_hold' && request.resource.data.status in ['waiting', 'called', 'cancelled']) ||
+               (resource.data.status == 'in_consultation' && request.resource.data.status in ['called', 'completed', 'cancelled']) ||
+               (resource.data.status == 'completed' && request.resource.data.status in ['completed', 'in_consultation']);
+      }
+
+      // Guest or authenticated patient check-in
+      allow create: if isValidQueuePayload() && (
+        // Staff/Doctors can create with any initial status (walk-ins)
+        isClinicStaff(request.resource.data.clinicId) ||
+        // Self check-in must start as 'waiting'
+        request.resource.data.status == 'waiting'
+      );
+
+      // Updates: Clinic staff/doctors manage queue transitions conforming to status FSM;
+      // clinicId, checkedInAt, and proximityAlertSent (once true) are strictly immutable.
+      // Patients can only self-cancel their own token (authenticated owner or matching private cancel proof token)
+      allow update: if isValidQueuePayload() &&
+        request.resource.data.clinicId == resource.data.clinicId &&
+        (!('checkedInAt' in resource.data) || request.resource.data.checkedInAt == resource.data.checkedInAt) &&
+        (!('proximityAlertSent' in resource.data) || resource.data.proximityAlertSent != true || ('proximityAlertSent' in request.resource.data && request.resource.data.proximityAlertSent == true)) &&
+        (
+          (isClinicStaff(resource.data.clinicId) && isValidQueueStatusTransition()) ||
+          (
+            // Guest or patient self-cancellation: requires authenticated owner OR matching queue_cancel_tokens secret
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelledAt', 'updatedAt', 'cancelSecret']) &&
+            request.resource.data.status == 'cancelled' &&
+            (
+              (isAuthenticated() && 'patientId' in resource.data && resource.data.patientId != null && resource.data.patientId == request.auth.uid) ||
+              (
+                exists(/databases/$(database)/documents/queue_cancel_tokens/$(entryId)) &&
+                'cancelSecret' in request.resource.data &&
+                request.resource.data.cancelSecret is string &&
+                get(/databases/$(database)/documents/queue_cancel_tokens/$(entryId)).data.secret == request.resource.data.cancelSecret
+              )
+            )
+          )
+        );
+
+      // Delete: Strictly restricted to clinic staff and doctors
+      allow delete: if isClinicStaff(resource.data.clinicId);
+    }
+
+    // ===============================================================
+    // 6. Appointments Collection (Protected Patient Booking Records)
+    // ===============================================================
+    match /appointments/{appointmentId} {
+      // Patients can only read their own appointments; clinic doctors, staff, and admins can view clinic appointments
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicStaff(resource.data.clinicId) ||
+        (resource.data.patientId != null && resource.data.patientId == request.auth.uid)
+      );
+
+      function isValidAppointmentPayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.patientName is string &&
+               request.resource.data.patientName.size() >= 1 &&
+               request.resource.data.patientName.size() <= 100 &&
+               request.resource.data.appointmentAt is string &&
+               request.resource.data.appointmentAt.size() >= 1 &&
+               request.resource.data.appointmentAt.size() <= 50 &&
+               request.resource.data.status in ['scheduled', 'confirmed', 'arrived', 'completed', 'cancelled'] &&
+               (!('patientPhone' in request.resource.data) || request.resource.data.patientPhone == null || (request.resource.data.patientPhone is string && request.resource.data.patientPhone.size() <= 30)) &&
+               (!('patientId' in request.resource.data) || request.resource.data.patientId == null || (request.resource.data.patientId is string && request.resource.data.patientId.size() <= 100)) &&
+               (!('doctorName' in request.resource.data) || request.resource.data.doctorName == null || (request.resource.data.doctorName is string && request.resource.data.doctorName.size() <= 100)) &&
+               (!('doctorId' in request.resource.data) || request.resource.data.doctorId == null || (request.resource.data.doctorId is string && request.resource.data.doctorId.size() <= 100)) &&
+               (!('visitReason' in request.resource.data) || request.resource.data.visitReason == null || (request.resource.data.visitReason is string && request.resource.data.visitReason.size() <= 500)) &&
+               (!('tokenNumber' in request.resource.data) || request.resource.data.tokenNumber == null || (request.resource.data.tokenNumber is int && request.resource.data.tokenNumber > 0)) &&
+               (!('queueEntryId' in request.resource.data) || request.resource.data.queueEntryId == null || (request.resource.data.queueEntryId is string && request.resource.data.queueEntryId.size() <= 100)) &&
+               (!('arrivedAt' in request.resource.data) || request.resource.data.arrivedAt is timestamp || request.resource.data.arrivedAt is string) &&
+               (!('cancelledAt' in request.resource.data) || request.resource.data.cancelledAt is timestamp || request.resource.data.cancelledAt is string) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string);
+      }
+
+      function isValidAppointmentStatusTransition() {
+        return request.resource.data.status == resource.data.status ||
+               (resource.data.status == 'scheduled' && request.resource.data.status in ['confirmed', 'arrived', 'cancelled']) ||
+               (resource.data.status == 'confirmed' && request.resource.data.status in ['arrived', 'cancelled']) ||
+               (resource.data.status == 'arrived' && request.resource.data.status in ['completed', 'cancelled']);
+      }
+
+      // Patients and public guests can book slots (must start as 'scheduled' with null patientId for guests); clinic staff/doctors/admins can record bookings
+      allow create: if isValidAppointmentPayload() && (
+        (isAuthenticated() && (
+          isAdmin() ||
+          isClinicStaff(request.resource.data.clinicId)
+        )) ||
+        (
+          request.resource.data.status == 'scheduled' &&
+          (
+            !('patientId' in request.resource.data) ||
+            request.resource.data.patientId == null ||
+            (isAuthenticated() && request.resource.data.patientId == request.auth.uid)
+          )
+        )
+      );
+
+      // Clinic staff/doctors manage visit status; patients can self-cancel; kiosk/mobile patients can self check-in
+      // clinicId is immutable on update
+      allow update: if isValidAppointmentPayload() &&
+        request.resource.data.clinicId == resource.data.clinicId &&
+        (
+          (isAuthenticated() && (
+            isAdmin() ||
+            isClinicStaff(resource.data.clinicId) ||
+            (
+              resource.data.patientId == request.auth.uid &&
+              (
+                request.resource.data.status == 'cancelled' ||
+                request.resource.data.status == resource.data.status
+              )
+            )
+          ) && isValidAppointmentStatusTransition()) ||
+          (
+            // Self check-in from kiosk or mobile pass: transitions scheduled/confirmed to arrived with live token
+            resource.data.status in ['scheduled', 'confirmed'] &&
+            request.resource.data.status == 'arrived' &&
+            request.resource.data.tokenNumber is int &&
+            request.resource.data.tokenNumber > 0 &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'arrivedAt', 'tokenNumber', 'queueEntryId', 'updatedAt'])
+          )
+        );
+
+      // Clinic staff, clinic doctor, or admin can delete/archive appointments
+      allow delete: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicStaff(resource.data.clinicId)
+      );
+    }
+
+    // ===============================================================
+    // 7. Clinic Slots (Privacy-Safe Zero-PII Availability Check)
+    // ===============================================================
+    match /clinic_slots/{slotId} {
+      // Public read enables kiosks and public appointment booking portals to query slot availability without exposing patient identity
+      allow read: if true;
+
+      function isValidSlotPayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.appointmentAt is string &&
+               request.resource.data.appointmentAt.size() > 0 &&
+               request.resource.data.appointmentAt.size() <= 50 &&
+               request.resource.data.status in ['scheduled', 'confirmed', 'arrived', 'completed', 'cancelled'] &&
+               // DPDP Act 2023: strictly forbid patient PII fields in slot availability registry
+               !request.resource.data.keys().hasAny(['patientName', 'patientPhone', 'email', 'phone', 'patientId', 'visitReason']) &&
+               (!('doctorId' in request.resource.data) || request.resource.data.doctorId == null || (request.resource.data.doctorId is string && request.resource.data.doctorId.size() <= 120)) &&
+               (!('chamber' in request.resource.data) || request.resource.data.chamber == null || (request.resource.data.chamber is string && request.resource.data.chamber.size() <= 100)) &&
+               (!('source' in request.resource.data) || request.resource.data.source == null || (request.resource.data.source is string && request.resource.data.source.size() <= 50)) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string);
+      }
+
+      // Only clinic staff/doctors or new scheduled slot bookings can create slots
+      allow create: if isValidSlotPayload() && (
+        isClinicStaff(request.resource.data.clinicId) ||
+        request.resource.data.status == 'scheduled'
+      );
+
+      // Prevent anonymous overwrite/cancellation of booked slots; guests may only re-book cancelled slots or self check-in
+      allow update: if isValidSlotPayload() &&
+        request.resource.data.clinicId == resource.data.clinicId &&
+        request.resource.data.appointmentAt == resource.data.appointmentAt &&
+        (
+          isClinicStaff(resource.data.clinicId) ||
+          (resource.data.status == 'cancelled' && request.resource.data.status == 'scheduled') ||
+          (
+            resource.data.status in ['scheduled', 'confirmed'] &&
+            request.resource.data.status == 'arrived' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAuthenticated() && (isAdmin() || isClinicStaff(resource.data.clinicId));
+    }
+
+    // ===============================================================
+    // 8. Appointment Check-Ins Collection (Privacy-Safe Deterministic Lookup)
+    // ===============================================================
+    match /appointment_checkins/{checkInKey} {
+      // DPDP Act 2023 compliance: strictly forbid listing/enumeration to prevent scraping of patient names or phones
+      allow list: if false;
+
+      // Allow deterministic 1-document lookup by exact checkInKey: {clinicId}_{clean10DigitPhone}_{date}
+      allow get: if true;
+
+      function isValidCheckinPayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.patientName is string &&
+               request.resource.data.patientName.size() >= 1 &&
+               request.resource.data.patientName.size() <= 100 &&
+               request.resource.data.patientPhone is string &&
+               request.resource.data.patientPhone.size() >= 7 &&
+               request.resource.data.patientPhone.size() <= 30 &&
+               request.resource.data.appointmentAt is string &&
+               request.resource.data.appointmentAt.size() > 0 &&
+               request.resource.data.appointmentAt.size() <= 50 &&
+               request.resource.data.status in ['scheduled', 'confirmed', 'arrived', 'completed', 'cancelled'] &&
+               (!('appointmentId' in request.resource.data) || request.resource.data.appointmentId == null || (request.resource.data.appointmentId is string && request.resource.data.appointmentId.size() <= 100)) &&
+               (!('doctorName' in request.resource.data) || request.resource.data.doctorName == null || (request.resource.data.doctorName is string && request.resource.data.doctorName.size() <= 100)) &&
+               (!('visitReason' in request.resource.data) || request.resource.data.visitReason == null || (request.resource.data.visitReason is string && request.resource.data.visitReason.size() <= 500)) &&
+               (!('department' in request.resource.data) || request.resource.data.department == null || (request.resource.data.department is string && request.resource.data.department.size() <= 50)) &&
+               (!('departmentName' in request.resource.data) || request.resource.data.departmentName == null || (request.resource.data.departmentName is string && request.resource.data.departmentName.size() <= 100)) &&
+               (!('departmentPrefix' in request.resource.data) || request.resource.data.departmentPrefix == null || (request.resource.data.departmentPrefix is string && request.resource.data.departmentPrefix.size() <= 10)) &&
+               (!('tokenNumber' in request.resource.data) || request.resource.data.tokenNumber == null || (request.resource.data.tokenNumber is int && request.resource.data.tokenNumber > 0)) &&
+               (!('queueEntryId' in request.resource.data) || request.resource.data.queueEntryId == null || (request.resource.data.queueEntryId is string && request.resource.data.queueEntryId.size() <= 100)) &&
+               (!('arrivedAt' in request.resource.data) || request.resource.data.arrivedAt == null || request.resource.data.arrivedAt is timestamp || request.resource.data.arrivedAt is string) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string);
+      }
+
+      // Public booking portals and clinic staff can create check-in records (guests only with status 'scheduled')
+      allow create: if isValidCheckinPayload() && (
+        isClinicStaff(request.resource.data.clinicId) ||
+        request.resource.data.status == 'scheduled'
+      );
+
+      // Prevent anonymous tampering; guests can only transition scheduled/confirmed -> arrived during self check-in
+      allow update: if isValidCheckinPayload() &&
+        request.resource.data.clinicId == resource.data.clinicId &&
+        (
+          isClinicStaff(resource.data.clinicId) ||
+          (
+            resource.data.status in ['scheduled', 'confirmed'] &&
+            request.resource.data.status == 'arrived' &&
+            request.resource.data.tokenNumber is int &&
+            request.resource.data.tokenNumber > 0 &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'tokenNumber', 'queueEntryId', 'arrivedAt', 'updatedAt'])
+          )
+        );
+
+      // Only clinic staff or admins can delete check-in index records
+      allow delete: if isAuthenticated() && (isAdmin() || isClinicStaff(resource.data.clinicId));
+    }
+
+    // ===============================================================
+    // 9. Prescriptions Collection (Protected Medical Records)
+    // ===============================================================
+    match /prescriptions/{prescriptionId} {
+      // Only the patient, prescribing doctor, and clinic dispensary staff/doctors can read prescriptions
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        ('patientId' in resource.data && resource.data.patientId == request.auth.uid) ||
+        (resource.data.doctorId == request.auth.uid) ||
+        isClinicStaff(resource.data.clinicId)
+      );
+
+      function isValidPrescriptionPayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.doctorId is string &&
+               request.resource.data.doctorId.size() > 0 &&
+               request.resource.data.doctorId.size() <= 100 &&
+               request.resource.data.patientName is string &&
+               request.resource.data.patientName.size() >= 1 &&
+               request.resource.data.patientName.size() <= 100 &&
+               request.resource.data.diagnosis is string &&
+               request.resource.data.diagnosis.size() >= 1 &&
+               request.resource.data.diagnosis.size() <= 1000 &&
+               request.resource.data.dispensingStatus in ['pending', 'dispensed'] &&
+               ((request.resource.data.medicines is list && request.resource.data.medicines.size() <= 50) ||
+                (request.resource.data.medicines is string && request.resource.data.medicines.size() <= 1000)) &&
+               (!('doctorName' in request.resource.data) || request.resource.data.doctorName == null || (request.resource.data.doctorName is string && request.resource.data.doctorName.size() <= 100)) &&
+               (!('patientId' in request.resource.data) || request.resource.data.patientId == null || (request.resource.data.patientId is string && request.resource.data.patientId.size() <= 100)) &&
+               (!('patientPhone' in request.resource.data) || request.resource.data.patientPhone == null || (request.resource.data.patientPhone is string && request.resource.data.patientPhone.size() <= 30)) &&
+               (!('clinicName' in request.resource.data) || request.resource.data.clinicName == null || (request.resource.data.clinicName is string && request.resource.data.clinicName.size() <= 120)) &&
+               (!('tokenNumber' in request.resource.data) || request.resource.data.tokenNumber == null || (request.resource.data.tokenNumber is int && request.resource.data.tokenNumber > 0)) &&
+               (!('queueEntryId' in request.resource.data) || request.resource.data.queueEntryId == null || (request.resource.data.queueEntryId is string && request.resource.data.queueEntryId.size() <= 100)) &&
+               (!('followUp' in request.resource.data) || request.resource.data.followUp == null || (request.resource.data.followUp is string && request.resource.data.followUp.size() <= 200)) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string) &&
+               (!('dispensedAt' in request.resource.data) || request.resource.data.dispensedAt == null || request.resource.data.dispensedAt is timestamp || request.resource.data.dispensedAt is string);
+      }
+
+      // ONLY VERIFIED CLINIC DOCTORS (authoring as themselves) or ADMINS can write prescriptions (Prevents medical forgery & cross-clinic access)
+      allow create: if isAuthenticated() && isValidPrescriptionPayload() && (
+        isAdmin() ||
+        (isDoctor() && isClinicDoctor(request.resource.data.clinicId) && request.resource.data.doctorId == request.auth.uid)
+      );
+
+      // Authoring clinic doctors can edit their prescriptions; clinic staff can only update dispensing status
+      // Immutable clinicId and doctorId
+      allow update: if isAuthenticated() && isValidPrescriptionPayload() &&
+        request.resource.data.clinicId == resource.data.clinicId &&
+        request.resource.data.doctorId == resource.data.doctorId &&
+        (
+          isAdmin() ||
+          (isDoctor() && isClinicDoctor(resource.data.clinicId) && resource.data.doctorId == request.auth.uid) ||
+          (
+            isClinicStaff(resource.data.clinicId) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dispensingStatus', 'dispensedAt', 'updatedAt'])
+          )
+        );
+
+      // Only the authoring clinic doctor or admin can delete prescriptions
+      allow delete: if isAuthenticated() && (
+        isAdmin() ||
+        (isDoctor() && isClinicDoctor(resource.data.clinicId) && resource.data.doctorId == request.auth.uid)
+      );
+    }
+
+    // ===============================================================
+    // 10. Diagnostics Orders Collection (Ultrasound, CT, ECG, Lab)
+    // ===============================================================
+    match /diagnostics_orders/{orderId} {
+      // Clinic staff, clinic doctors, the ordering doctor, or the named patient may read
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicStaff(resource.data.clinicId) ||
+        ('patientId' in resource.data && resource.data.patientId == request.auth.uid) ||
+        ('doctorId' in resource.data && resource.data.doctorId == request.auth.uid)
+      );
+
+      function isValidDiagPayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.patientName is string &&
+               request.resource.data.patientName.size() >= 1 &&
+               request.resource.data.patientName.size() <= 100 &&
+               request.resource.data.testName is string &&
+               request.resource.data.testName.size() >= 1 &&
+               request.resource.data.testName.size() <= 150 &&
+               request.resource.data.status in ['pending', 'in_scan', 'completed', 'cancelled'] &&
+               (!('roomName' in request.resource.data) || request.resource.data.roomName == null || (request.resource.data.roomName is string && request.resource.data.roomName.size() <= 100)) &&
+               (!('priority' in request.resource.data) || request.resource.data.priority == null || request.resource.data.priority in ['routine', 'urgent', 'stat', 'normal']) &&
+               (!('doctorId' in request.resource.data) || request.resource.data.doctorId == null || (request.resource.data.doctorId is string && request.resource.data.doctorId.size() <= 120)) &&
+               (!('patientId' in request.resource.data) || request.resource.data.patientId == null || (request.resource.data.patientId is string && request.resource.data.patientId.size() <= 120)) &&
+               (!('queueEntryId' in request.resource.data) || request.resource.data.queueEntryId == null || (request.resource.data.queueEntryId is string && request.resource.data.queueEntryId.size() <= 120)) &&
+               (!('tokenNumber' in request.resource.data) || request.resource.data.tokenNumber == null || (request.resource.data.tokenNumber is int && request.resource.data.tokenNumber > 0)) &&
+               (!('orderedAt' in request.resource.data) || request.resource.data.orderedAt is timestamp || request.resource.data.orderedAt is string) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string);
+      }
+
+      // Clinic doctors or front desk staff can create diagnostic scan orders
+      allow create: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicStaff(request.resource.data.clinicId)
+      ) && isValidDiagPayload();
+
+      // Clinic staff, clinic doctors & technicians can update status (in_scan, completed, etc.); clinicId is immutable
+      allow update: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicStaff(resource.data.clinicId)
+      ) && isValidDiagPayload() && request.resource.data.clinicId == resource.data.clinicId;
+
+      // Clinic doctor, clinic staff, or admin can delete diagnostic orders
+      allow delete: if isAuthenticated() && (
+        isAdmin() ||
+        isClinicDoctor(resource.data.clinicId) ||
+        isClinicStaff(resource.data.clinicId)
+      );
+    }
+
+    // ===============================================================
+    // 11. Admin Audit Logs (Append-Only Immutable Audit Trail)
+    // ===============================================================
+    match /admin_audit_logs/{logId} {
+      allow read: if isAdmin();
+
+      function isValidAuditLogPayload() {
+        return request.resource.data.action is string &&
+               request.resource.data.action.size() >= 1 &&
+               request.resource.data.action.size() <= 100 &&
+               (!('targetUserId' in request.resource.data) || request.resource.data.targetUserId == null || (request.resource.data.targetUserId is string && request.resource.data.targetUserId.size() <= 120)) &&
+               (!('targetEmail' in request.resource.data) || request.resource.data.targetEmail == null || (request.resource.data.targetEmail is string && request.resource.data.targetEmail.size() <= 150)) &&
+               (!('newRole' in request.resource.data) || request.resource.data.newRole == null || (request.resource.data.newRole is string && request.resource.data.newRole.size() <= 50)) &&
+               (!('performedBy' in request.resource.data) || request.resource.data.performedBy == null || (request.resource.data.performedBy is string && request.resource.data.performedBy.size() <= 150)) &&
+               (!('timestamp' in request.resource.data) || request.resource.data.timestamp is timestamp || request.resource.data.timestamp is string);
+      }
+
+      allow create: if isAdmin() && isValidAuditLogPayload();
+      allow update, delete: if false; // Append-only: logs cannot be altered or erased
+    }
+
+    // ===============================================================
+    // 12. Clinic Daily Counters (Atomic Monotonic Token Progression)
+    // ===============================================================
+    match /clinic_counters/{counterId} {
+      // Public read enables kiosk/QR scan to display queue length
+      allow read: if true;
+
+      function isValidCounterPayload() {
+        return request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.date is string &&
+               request.resource.data.date.size() >= 8 &&
+               request.resource.data.date.size() <= 20 &&
+               request.resource.data.lastToken is int &&
+               request.resource.data.lastToken > 0 &&
+               request.resource.data.lastToken <= 10000 &&
+               (!('department' in request.resource.data) || request.resource.data.department == null || (request.resource.data.department is string && request.resource.data.department.size() <= 50)) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string);
+      }
+
+      // Allow atomic creation of daily counter (non-staff must initialize at 1 to prevent counter exhaustion DoS)
+      allow create: if isValidCounterPayload() && (
+        isClinicStaff(request.resource.data.clinicId) ||
+        request.resource.data.lastToken == 1
+      );
+
+      // Allow atomic monotonic increment (non-staff strictly +1 per write; clinicId & date immutable; department immutable if set)
+      allow update: if isValidCounterPayload() &&
+                       request.resource.data.clinicId == resource.data.clinicId &&
+                       request.resource.data.date == resource.data.date &&
+                       (!('department' in resource.data) || request.resource.data.department == resource.data.department) &&
+                       (
+                         (isClinicStaff(resource.data.clinicId) && request.resource.data.lastToken >= resource.data.lastToken) ||
+                         request.resource.data.lastToken == resource.data.lastToken + 1
+                       );
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 13. Web Push Subscriptions Collection (Lock-screen Notifications)
+    // ===============================================================
+    match /push_subscriptions/{subId} {
+      function isValidPushSubscriptionPayload() {
+        return request.resource.data.endpoint is string &&
+               request.resource.data.endpoint.size() >= 1 &&
+               request.resource.data.endpoint.size() <= 2000 &&
+               request.resource.data.endpoint.matches("^https://.*") &&
+               request.resource.data.keys is map &&
+               'auth' in request.resource.data.keys &&
+               request.resource.data.keys.auth is string &&
+               request.resource.data.keys.auth.size() >= 1 &&
+               request.resource.data.keys.auth.size() <= 200 &&
+               'p256dh' in request.resource.data.keys &&
+               request.resource.data.keys.p256dh is string &&
+               request.resource.data.keys.p256dh.size() >= 1 &&
+               request.resource.data.keys.p256dh.size() <= 500 &&
+               (!('clinicId' in request.resource.data) || request.resource.data.clinicId == null || (request.resource.data.clinicId is string && request.resource.data.clinicId.size() <= 120)) &&
+               (!('queueEntryId' in request.resource.data) || request.resource.data.queueEntryId == null || (request.resource.data.queueEntryId is string && request.resource.data.queueEntryId.size() <= 120)) &&
+               (!('tokenNumber' in request.resource.data) || request.resource.data.tokenNumber == null || request.resource.data.tokenNumber is number) &&
+               (!('patientId' in request.resource.data) || request.resource.data.patientId == null || (request.resource.data.patientId is string && request.resource.data.patientId.size() <= 120)) &&
+               (!('patientPhone' in request.resource.data) || request.resource.data.patientPhone == null || (request.resource.data.patientPhone is string && request.resource.data.patientPhone.size() <= 30)) &&
+               (!('userAgent' in request.resource.data) || request.resource.data.userAgent == null || (request.resource.data.userAgent is string && request.resource.data.userAgent.size() <= 500)) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || request.resource.data.updatedAt is string) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || request.resource.data.createdAt is string);
+      }
+
+      // Public walk-ins and authenticated users can subscribe device endpoints for push updates
+      allow create, update: if isValidPushSubscriptionPayload();
+
+      // Read & Delete: Clinic staff/doctors or the subscription owner (zero public enumeration)
+      allow read, delete: if isAuthenticated() && (
+        isAdmin() ||
+        ('clinicId' in resource.data && isClinicStaff(resource.data.clinicId)) ||
+        ('patientId' in resource.data && resource.data.patientId != null && resource.data.patientId == request.auth.uid)
+      );
+    }
+
+    // ===============================================================
+    // 14. Queue Status Public Mirror (Zero-PII Live Queue Telemetry)
+    // ===============================================================
+    match /queue_status/{entryId} {
+      // Public read enables live waiting room TVs, kiosks, and patient trackers without exposing PII
+      allow read: if true;
+
+      function isValidQueueStatusPayload() {
+        return request.resource.data.keys().hasOnly([
+                 'clinicId', 'tokenNumber', 'status', 'department', 'departmentName',
+                 'departmentPrefix', 'departmentIcon', 'departmentColor', 'departmentBg',
+                 'departmentBorder', 'calledChamber', 'assignedChamber', 'calledByDoctorName',
+                 'entryDate', 'updatedAt'
+               ]) &&
+               !request.resource.data.keys().hasAny([
+                 'patientName', 'patientPhone', 'patientId', 'visitReason',
+                 'consentRecord', 'clientIpHash', 'email', 'phone'
+               ]) &&
+               request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.tokenNumber is int &&
+               request.resource.data.tokenNumber > 0 &&
+               request.resource.data.tokenNumber <= 10000 &&
+               request.resource.data.status in ['waiting', 'called', 'on_hold', 'in_consultation', 'completed', 'cancelled'] &&
+               (!('department' in request.resource.data) || request.resource.data.department == null || (request.resource.data.department is string && request.resource.data.department.size() <= 50)) &&
+               (!('departmentName' in request.resource.data) || request.resource.data.departmentName == null || (request.resource.data.departmentName is string && request.resource.data.departmentName.size() <= 100)) &&
+               (!('departmentPrefix' in request.resource.data) || request.resource.data.departmentPrefix == null || (request.resource.data.departmentPrefix is string && request.resource.data.departmentPrefix.size() <= 10)) &&
+               (!('departmentIcon' in request.resource.data) || request.resource.data.departmentIcon == null || (request.resource.data.departmentIcon is string && request.resource.data.departmentIcon.size() <= 20)) &&
+               (!('departmentColor' in request.resource.data) || request.resource.data.departmentColor == null || (request.resource.data.departmentColor is string && request.resource.data.departmentColor.size() <= 30)) &&
+               (!('departmentBg' in request.resource.data) || request.resource.data.departmentBg == null || (request.resource.data.departmentBg is string && request.resource.data.departmentBg.size() <= 30)) &&
+               (!('departmentBorder' in request.resource.data) || request.resource.data.departmentBorder == null || (request.resource.data.departmentBorder is string && request.resource.data.departmentBorder.size() <= 30)) &&
+               (!('calledChamber' in request.resource.data) || request.resource.data.calledChamber == null || (request.resource.data.calledChamber is string && request.resource.data.calledChamber.size() <= 50)) &&
+               (!('assignedChamber' in request.resource.data) || request.resource.data.assignedChamber == null || (request.resource.data.assignedChamber is string && request.resource.data.assignedChamber.size() <= 50)) &&
+               (!('calledByDoctorName' in request.resource.data) || request.resource.data.calledByDoctorName == null || (request.resource.data.calledByDoctorName is string && request.resource.data.calledByDoctorName.size() <= 100)) &&
+               (!('entryDate' in request.resource.data) || request.resource.data.entryDate == null || (request.resource.data.entryDate is string && request.resource.data.entryDate.size() <= 20)) &&
+               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 100));
+      }
+
+      allow create: if isValidQueueStatusPayload();
+
+      allow update: if isValidQueueStatusPayload() &&
+        request.resource.data.clinicId == resource.data.clinicId &&
+        (
+          isClinicStaff(resource.data.clinicId) ||
+          (
+            request.resource.data.status == 'cancelled' &&
+            request.resource.data.tokenNumber == resource.data.tokenNumber &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt', 'entryDate']) &&
+            exists(/databases/$(database)/documents/queue_entries/$(entryId)) &&
+            get(/databases/$(database)/documents/queue_entries/$(entryId)).data.status == 'cancelled'
+          )
+        );
+
+      allow delete: if isClinicStaff(resource.data.clinicId);
+    }
+
+    // ===============================================================
+    // 15. Deterministic Queue Lookup Index (Anti-Enumeration)
+    // ===============================================================
+    match /queue_lookups/{lookupKey} {
+      // Strictly forbid listing/scraping to prevent enumeration
+      allow list: if false;
+
+      // Only deterministic single-doc lookup by exact key {clinicId}_{clean10Phone}_{tokenNumber}_{entryDate}
+      allow get: if true;
+
+      function isValidQueueLookupPayload() {
+        return request.resource.data.keys().hasOnly([
+                 'clinicId', 'queueEntryId', 'tokenNumber', 'entryDate',
+                 'department', 'departmentPrefix', 'createdAt'
+               ]) &&
+               !request.resource.data.keys().hasAny([
+                 'patientName', 'patientPhone', 'phone', 'visitReason', 'email'
+               ]) &&
+               request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.queueEntryId is string &&
+               request.resource.data.queueEntryId.size() > 0 &&
+               request.resource.data.queueEntryId.size() <= 100 &&
+               request.resource.data.tokenNumber is int &&
+               request.resource.data.tokenNumber > 0 &&
+               request.resource.data.tokenNumber <= 10000 &&
+               request.resource.data.entryDate is string &&
+               request.resource.data.entryDate.size() >= 8 &&
+               request.resource.data.entryDate.size() <= 20 &&
+               (!('department' in request.resource.data) || request.resource.data.department == null || (request.resource.data.department is string && request.resource.data.department.size() <= 50)) &&
+               (!('departmentPrefix' in request.resource.data) || request.resource.data.departmentPrefix == null || (request.resource.data.departmentPrefix is string && request.resource.data.departmentPrefix.size() <= 10)) &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || (request.resource.data.createdAt is string && request.resource.data.createdAt.size() <= 100));
+      }
+
+      allow create: if isValidQueueLookupPayload();
+
+      allow update: if isAuthenticated() &&
+        (isAdmin() || isClinicStaff(resource.data.clinicId)) &&
+        isValidQueueLookupPayload() &&
+        request.resource.data.clinicId == resource.data.clinicId;
+
+      allow delete: if isAuthenticated() && (isAdmin() || isClinicStaff(resource.data.clinicId));
+    }
+
+    // ===============================================================
+    // 16. Private Cancel Proof Tokens (queue_cancel_tokens/{entryId})
+    // ===============================================================
+    match /queue_cancel_tokens/{entryId} {
+      // NEVER readable by anyone — write-only secret vault
+      allow read: if false;
+
+      function isValidCancelTokenPayload() {
+        return request.resource.data.keys().hasOnly(['clinicId', 'secret', 'createdAt']) &&
+               request.resource.data.clinicId is string &&
+               request.resource.data.clinicId.size() > 0 &&
+               request.resource.data.clinicId.size() <= 100 &&
+               request.resource.data.secret is string &&
+               request.resource.data.secret.size() >= 16 &&
+               request.resource.data.secret.size() <= 128 &&
+               (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp || (request.resource.data.createdAt is string && request.resource.data.createdAt.size() <= 100));
+      }
+
+      // Prevent post-creation hijack: token can only be registered before queue_entries/{entryId} exists
+      allow create: if isValidCancelTokenPayload() &&
+                       !exists(/databases/$(database)/documents/queue_entries/$(entryId));
+      allow update, delete: if false;
+    }
+  }
+}

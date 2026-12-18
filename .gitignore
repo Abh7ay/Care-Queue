@@ -1,0 +1,43 @@
+# dependencies
+node_modules/
+dist/
+
+# Next.js build output
+.next/
+out/
+build/
+tsconfig.tsbuildinfo
+
+# Environment variables & local secrets (NEVER COMMIT SECRETS)
+.env*
+!.env.example
+# OS files
+.DS_Store
+Thumbs.db
+*.pem
+*.key
+*.cert
+service-account*.json
+firebase-adminsdk*.json
+.vercel/
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+firebase-debug.log*
+firestore-debug.log*
+
+# IDE & Editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Testing & Coverage
+coverage/
+.turbo/
+
+# WhatsApp Bridge Auth Session
+.whatsapp_session/
