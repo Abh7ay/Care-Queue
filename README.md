@@ -8,15 +8,13 @@ CareQueue is an open-source, self-hostable clinical queue and appointment platfo
 
 ## Screenshots
 
-| Live Queue & Patient QR Pass | Doctor Consultation Desk |
+| Authentication & Onboarding (`/`, `/signup`) | Public Appointment Booking (`/book`) |
 | :---: | :---: |
-| ![Patient QR Pass Screenshot](docs/screenshots/patient-pass-placeholder.png) | ![Doctor Desk Screenshot](docs/screenshots/doctor-desk-placeholder.png) |
+| ![Authentication & Onboarding](docs/screenshots/auth-portal.jpg) | ![Public Booking Portal](docs/screenshots/booking-portal.jpg) |
 
-| Front Desk Reception (`/staff`) | Public Slot Booking (`/book`) |
+| Doctor Consultation Workspace (`/doctor`) | Front Desk Reception (`/staff`) |
 | :---: | :---: |
-| ![Reception Desk Screenshot](docs/screenshots/staff-desk-placeholder.png) | ![Public Booking Screenshot](docs/screenshots/booking-placeholder.png) |
-
-_(Replace the placeholder paths above once screenshots are added under `docs/screenshots/`.)_
+| ![Doctor Consultation Workspace](docs/screenshots/doctor-workspace.jpg) | ![Front Desk Reception Workspace](docs/screenshots/staff-workspace.jpg) |
 
 ---
 
